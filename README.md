@@ -12,7 +12,7 @@ Cycle de vie d'un lot : `EN_ATTENTE_RESSOURCES → EN_PRODUCTION → EN_CONTROLE
 
 ## Diagramme de classes
 
-Chaque service possède ses propres entités. Les flèches en pointillés représentent les références entre services (par identifiant), sans préjuger du protocole de communication.
+Chaque service possède ses propres entités. Les flèches en pointillés représentent les références entre services (par identifiant), sans préjuger du protocole de communication. Le `NotificationEmailDto` est copié dans `service-production` (producteur) et `service-notification` (consommateur) et circule en JSON via RabbitMQ.
 
 ```mermaid
 classDiagram
@@ -45,12 +45,13 @@ classDiagram
     namespace service_production {
         class ProductionLot {
             id : Long
+            idempotencyKey : String
             machineId : Long
-            produit : String
-            quantiteProjetee : int
-            quantiteProduite : int
-            dateDebut : Date
+            controleurId : Long
+            dateLot : Date
             statut : StatutLot
+            coutTotal : BigDecimal
+            lignes : List<ProductionMaterial>
         }
         class StatutLot {
             <<enumeration>>
@@ -61,19 +62,19 @@ classDiagram
             REBUTE
             ANNULE
         }
-        class QualityCheck {
-            id : Long
-            lotId : Long
-            controleurId : Long
-            date : Date
-            tauxDefectueux : double
-            conforme : boolean
-        }
         class ProductionMaterial {
             id : Long
-            lotId : Long
             rawMaterialId : Long
-            quantiteNecessaire : double
+            quantite : int
+            prixUnitaire : BigDecimal
+            sousTotal : BigDecimal
+            lot : ProductionLot
+        }
+        class NotificationEmailDto_P {
+            <<DTO>>
+            destinataire : String
+            objet : String
+            contenu : String
         }
     }
 
@@ -81,17 +82,17 @@ classDiagram
         class FinishedGood {
             id : Long
             lotId : Long
-            reference : String
+            designation : String
             quantite : int
-            entrepot : String
-            statut : String
+            dateEntree : Date
         }
         class Defect {
             id : Long
             lotId : Long
             type : String
-            quantite : int
-            cause : String
+            description : String
+            gravite : String
+            dateDetection : Date
         }
     }
 
@@ -105,18 +106,30 @@ classDiagram
         }
     }
 
+    namespace service_notification {
+        class NotificationEmailDto_N {
+            <<DTO>>
+            destinataire : String
+            objet : String
+            contenu : String
+        }
+    }
+
     %% Relations internes
     Machine --> StatutMachine : statut
     ProductionLot --> StatutLot : statut
-    ProductionLot "1" *-- "0..*" ProductionMaterial : besoins
-    ProductionLot "1" *-- "0..*" QualityCheck : contrôles
+    ProductionLot "1" *-- "0..*" ProductionMaterial : lignes
+    ProductionLot ..> NotificationEmailDto_P : construit après création
 
     %% Dépendances entre services (références par identifiant)
-    ProductionLot ..> Machine : référence par machineId
-    ProductionMaterial ..> RawMaterial : référence par rawMaterialId
-    QualityCheck ..> User : référence par controleurId
-    FinishedGood ..> ProductionLot : référence par lotId
-    Defect ..> ProductionLot : référence par lotId
+    ProductionLot ..> Machine : machineId
+    ProductionLot ..> User : controleurId
+    ProductionMaterial ..> RawMaterial : rawMaterialId
+    FinishedGood ..> ProductionLot : lotId
+    Defect ..> ProductionLot : lotId
+
+    %% Message asynchrone (RabbitMQ, file notifications.email)
+    NotificationEmailDto_P ..> NotificationEmailDto_N : JSON via RabbitMQ
 ```
 
 ## Architecture
@@ -127,7 +140,12 @@ classDiagram
 | `eureka-server` (`service-registry`) | Service Registry (découverte des services) | 8761 |
 | `config-server` | Configuration centralisée depuis `config-repo` sur Git | 8888 |
 | `service-atelier` | Machines et matières premières | 8081 |
+| `service-production` | Lots de production, orchestration, publication des notifications | 8082 |
+| `service-stock` | Produits finis et défauts | 8083 |
 | `service-utilisateurs` | Utilisateurs (contrôleurs qualité) | 8084 |
+| `service-notification` | Consommation RabbitMQ et envoi d'email (non exposé par la Gateway) | 8085 |
+| RabbitMQ | File `notifications.email` | 5672 / 15672 |
+| Mailpit | Serveur SMTP de test | 1025 / 8025 |
 
 ```mermaid
 flowchart LR
@@ -138,27 +156,47 @@ flowchart LR
         eureka["eureka-server<br/>service-registry :8761"]
         config["config-server<br/>:8888"]
         repo["config-repo<br/>GitHub : main"]
+        rabbit["RabbitMQ<br/>notifications.email<br/>AMQP :5672 / UI :15672"]
+        mailpit["Mailpit<br/>SMTP :1025 / UI :8025"]
     end
 
     subgraph metier [Services métier]
         atelier["service-atelier<br/>:8081"]
+        production["service-production<br/>:8082<br/>Cache Caffeine"]
+        stock["service-stock<br/>:8083"]
         utilisateurs["service-utilisateurs<br/>:8084"]
+        notification["service-notification<br/>:8085"]
     end
 
+    gw --> production
+    gw --> stock
     gw --> atelier
     gw --> utilisateurs
 
+    production -->|"Feign + Retry + Circuit Breaker"| atelier
+    production -->|"Feign + Retry + Circuit Breaker"| utilisateurs
+    stock -->|Feign| production
+
+    production -->|"publication JSON<br/>notifications.email"| rabbit
+    rabbit -->|"consommation<br/>notifications.email"| notification
+    notification -->|SMTP| mailpit
+
     gw -.-> eureka
+    production -.-> eureka
+    stock -.-> eureka
     atelier -.-> eureka
     utilisateurs -.-> eureka
+    notification -.-> eureka
     gw -. "configuration au démarrage" .-> config
+    production -. "configuration au démarrage" .-> config
+    stock -. "configuration au démarrage" .-> config
     atelier -. "configuration au démarrage" .-> config
     utilisateurs -. "configuration au démarrage" .-> config
+    notification -. "configuration au démarrage" .-> config
     config -->|lit config-repo| repo
-
 ```
 
-Flèches pleines : routage des requêtes par la Gateway, qui découvre les instances avec Eureka, et lecture de `config-repo` par le Config Server. Flèches en pointillés : enregistrement auprès d'Eureka et récupération de la configuration distante au démarrage.
+Flèches pleines : routage des requêtes par la Gateway, appels Feign (avec Retry, Circuit Breaker et timeouts depuis `service-production` vers `service-atelier` et `service-utilisateurs`), publication puis consommation du message RabbitMQ, envoi SMTP vers Mailpit, et lecture de `config-repo` par le Config Server. Flèches en pointillés : enregistrement auprès d'Eureka et récupération de la configuration distante au démarrage. `service-production` met en cache les lectures (Caffeine) et `service-notification` n'est pas exposé par la Gateway.
 
 ## Lancer le projet
 
